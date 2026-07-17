@@ -14,10 +14,20 @@
 # limitations under the License.
 """Key interfaces for defining a stage in the curation pipeline."""
 
+from typing import ClassVar
+
 import attrs
 import ray
 
 from cosmos_curator.core.interfaces.model_interface import ModelInterface
+from cosmos_curator.core.interfaces.stage_contract import (
+    CostModel,
+    ErrorCase,
+    IOSpec,
+    QualitySignal,
+    SelfDescribingMixin,
+    StageContract,
+)
 from cosmos_curator.core.utils.pixi_runtime_envs import PixiRuntimeEnv
 from cosmos_xenna.pipelines.private.resources import NodeInfo, Resources, WorkerMetadata
 from cosmos_xenna.pipelines.private.specs import Stage, StageSpec
@@ -66,14 +76,43 @@ class CuratorStageResource:
     gpus: float | int = 0
 
 
-class CuratorStage(Stage[PipelineTask, PipelineTask]):
+class CuratorStage(SelfDescribingMixin, Stage[PipelineTask, PipelineTask]):
     """Base class for a stage in curation pipeline.
 
     The very base class Stage[T, V] is templated with T and V, where T is the type of input task
     while V is the type of the output task for this stage.
     Here we use PipelineTask as both the input and output task type because all pipeline task class should inherit
     from PipelineTask class. When building a pipeline, they can be different derived classes.
+
+    ``SelfDescribingMixin`` (listed first so its ``describe()`` is not shadowed) adds a
+    machine-readable :class:`~cosmos_curator.core.interfaces.stage_contract.StageContract`.
+    Subclasses opt into richer descriptions via the ``_contract_*`` class attributes; the
+    default ``describe()`` already reports name, resources and conda env for every stage.
     """
+
+    # Stage-specific contract metadata; subclasses override to enrich describe().
+    _contract_io: ClassVar[IOSpec | None] = None
+    _contract_quality_signals: ClassVar[list[QualitySignal]] = []
+    _contract_errors: ClassVar[list[ErrorCase]] = []
+    _contract_cost: ClassVar[CostModel | None] = None
+
+    def describe(self) -> StageContract:
+        """Return this stage's machine-readable contract.
+
+        Extends :meth:`SelfDescribingMixin._contract_common` with stage-specific fields,
+        reading ``resources`` from the host so the contract mirrors real requirements.
+        """
+        resources = self.resources
+        return StageContract(
+            kind="stage",
+            **self._contract_common(),
+            io=self._contract_io or IOSpec(task_type="PipelineTask"),
+            cpus=float(resources.cpus),
+            gpus=float(resources.gpus),
+            quality_signals=list(self._contract_quality_signals),
+            errors=list(self._contract_errors),
+            cost=self._contract_cost,
+        )
 
     @property
     def resources(self) -> CuratorStageResource:

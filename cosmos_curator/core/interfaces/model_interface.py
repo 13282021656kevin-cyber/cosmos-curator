@@ -16,15 +16,33 @@
 
 import abc
 
+from cosmos_curator.core.interfaces.stage_contract import ModelContract, SelfDescribingMixin
 
-class ModelInterface(abc.ABC):
+
+class ModelInterface(SelfDescribingMixin, abc.ABC):
     """Abstract base class that defines an interface for machine learning models.
 
     Specifically focused on their weight handling and environmental setup.
 
     This interface allows our pipeline code to download weights locally and setup models in a uniform
     way. It does not place any restrictions on how inference is run.
+
+    ``SelfDescribingMixin`` (listed first so its ``describe()`` is not shadowed) makes every
+    model self-describing: :meth:`describe` returns a
+    :class:`~cosmos_curator.core.interfaces.stage_contract.ModelContract` capturing the model's
+    name, version, conda env, tunable params and ``model_id_names``.
     """
+
+    def describe(self) -> ModelContract:
+        """Return this model's machine-readable contract.
+
+        Extends :meth:`SelfDescribingMixin._contract_common` with ``model_id_names``.
+        """
+        return ModelContract(
+            kind="model",
+            **self._contract_common(),
+            model_id_names=list(self.model_id_names),
+        )
 
     @property
     @abc.abstractmethod

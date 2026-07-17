@@ -32,7 +32,7 @@ Ray task boundary (roughly ``frames * objects * H * W`` boolean bytes per clip).
 import collections
 import pathlib
 import tempfile
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import attrs
 import cv2
@@ -42,6 +42,13 @@ import torch
 from loguru import logger
 
 from cosmos_curator.core.interfaces.model_interface import ModelInterface
+from cosmos_curator.core.interfaces.stage_contract import (
+    CostModel,
+    ErrorCase,
+    IOSpec,
+    ParamSpec,
+    QualitySignal,
+)
 from cosmos_curator.core.interfaces.stage_interface import CuratorStage, CuratorStageResource
 from cosmos_curator.core.utils.data.bytes_transport import bytes_to_numpy
 from cosmos_curator.core.utils.infra.gpu_start_helper import gpu_stage_startup
@@ -301,6 +308,123 @@ class SAM3BBoxStage(CuratorStage):
     ``clip.encoded_data`` (post-transcode mp4 bytes) and populates ``Clip``'s
     SAM3 output fields.
     """
+
+    VERSION: ClassVar[str] = "1.0.0"
+
+    _contract_io: ClassVar[IOSpec] = IOSpec(
+        task_type="SplitPipeTask",
+        reads=["videos[].clips[].encoded_data", "videos[].clips[].duration"],
+        writes=[
+            "videos[].clips[].sam3_objects_by_frame",
+            "videos[].clips[].sam3_instances",
+            "videos[].clips[].sam3_annotated_video",
+            "videos[].clips[].errors[sam3_bbox]",
+        ],
+    )
+    # Tunable knobs. The prose here is the structured counterpart of the SAM3
+    # tuning guidance in the ``__init__`` docstring and ``tools/sam3_bbox_demo.py``.
+    _contract_params: ClassVar[list[ParamSpec]] = [
+        ParamSpec(
+            name="target_fps",
+            type="float",
+            default=10.0,
+            min=0.0,
+            unit="fps",
+            effect_up="finer temporal sampling at higher GPU cost",
+            effect_down="cheaper/faster but may miss short-lived objects",
+            tags=["cost", "quality"],
+        ),
+        ParamSpec(
+            name="max_clip_duration_s",
+            type="float",
+            default=30.0,
+            min=0.0,
+            unit="seconds",
+            effect_up="process longer clips at the risk of GPU OOM",
+            effect_down="skip more long clips to bound GPU memory",
+            tags=["cost", "stability"],
+        ),
+        ParamSpec(
+            name="session_reset_s",
+            type="float",
+            default=10.0,
+            min=0.0,
+            unit="seconds",
+            effect_up="longer chunks (more context) but more GPU memory",
+            effect_down="shorter chunks bound GPU memory; may lose cross-chunk track continuity",
+            tags=["cost", "stability"],
+        ),
+        ParamSpec(
+            name="score_threshold_detection",
+            type="float",
+            default=None,
+            min=0.0,
+            max=1.0,
+            effect_up="suppress low-confidence false positives (fewer phantom boxes)",
+            effect_down="detect more objects at the risk of more noise",
+            tags=["quality", "false-positive"],
+        ),
+        ParamSpec(
+            name="det_nms_thresh",
+            type="float",
+            default=None,
+            min=0.0,
+            max=1.0,
+            effect_up="keep more overlapping detections (crowded scenes)",
+            effect_down="aggressively merge nearby boxes and reduce duplicates",
+            tags=["quality"],
+        ),
+        ParamSpec(
+            name="new_det_thresh",
+            type="float",
+            default=None,
+            min=0.0,
+            max=1.0,
+            effect_up="stricter about starting new tracks (fewer phantom objects)",
+            effect_down="pick up faint or partially-occluded objects sooner",
+            tags=["quality", "false-positive"],
+        ),
+        ParamSpec(
+            name="recondition_every_nth_frame",
+            type="int",
+            default=None,
+            min=0,
+            unit="frames",
+            effect_up="less compute overhead",
+            effect_down="correct tracker drift more often (fixes stationary-object flicker)",
+            tags=["quality", "cost"],
+        ),
+    ]
+    _contract_quality_signals: ClassVar[list[QualitySignal]] = [
+        QualitySignal(
+            name="num_instances",
+            kind="count",
+            description="distinct tracked object instances per clip (len(clip.sam3_instances))",
+        ),
+        QualitySignal(
+            name="num_annotated_frames",
+            kind="count",
+            description="frames with at least one detection (len(clip.sam3_objects_by_frame))",
+        ),
+    ]
+    _contract_errors: ClassVar[list[ErrorCase]] = [
+        ErrorCase(
+            error_class="clip_too_long",
+            retriable=False,
+            suggested_action="raise max_clip_duration_s, or pre-split the clip; recorded in clip.errors",
+        ),
+        ErrorCase(
+            error_class="missing_encoded_data",
+            retriable=False,
+            suggested_action="ensure the transcode stage ran before this stage",
+        ),
+        ErrorCase(
+            error_class="inference_error",
+            retriable=True,
+            suggested_action="lower session_reset_s or gpus_per_worker (likely GPU OOM); then re-run the clip",
+        ),
+    ]
+    _contract_cost: ClassVar[CostModel] = CostModel(unit="clip", throughput_per_worker=None)
 
     def __init__(  # noqa: PLR0913  # flat config surface keeps CLI wiring straightforward
         self,
