@@ -11,7 +11,12 @@ Cosmos Curator is a video curation system for AI training data generation, built
 
 ## Development
 
-**Setup**: `git submodule update --init --recursive`; `./devset.sh` installs local git hooks and runs a build smoke test.
+**Setup** (run once, right after cloning):
+```bash
+git submodule update --init --recursive   # fetch the cosmos-xenna submodule
+./devset.sh                               # REQUIRED: installs pre-commit git hooks + build smoke test
+```
+`./devset.sh` runs `pre-commit install`, so `ruff check --fix` and `ruff format` run automatically on every `git commit` (staged files only). Skipping this step means commits are NOT style-checked locally — CI will still catch issues, but you lose the fast local feedback loop. To install just the hooks without the build smoke test: `pixi run -e tools pre-commit install`.
 
 **Code Quality** (run globally before committing, not just on changed files):
 ```bash

@@ -79,13 +79,25 @@ cosmos-curator/
 ├── examples                # Example configuration files and scripts
 ```
 
-Note: To initialize and update the `cosmos-xenna` submodule, run:
+## Development Setup
+
+After cloning, run these two steps once to set up your local environment:
 
 ```bash
-git submodule update --init --recursive
+git submodule update --init --recursive   # initialize/update the cosmos-xenna submodule
+./devset.sh                               # install pre-commit git hooks + run a build smoke test
 ```
 
-This ensures all submodule content is checked out correctly.
+`./devset.sh` runs `pre-commit install`, which wires up a git pre-commit hook so that
+`ruff check --fix` and `ruff format` run automatically on every `git commit` (on staged files),
+keeping code style consistent. **Do not skip this step** — otherwise your commits will not be
+style-checked locally. To install only the hooks (without the build smoke test):
+
+```bash
+pixi run -e tools pre-commit install
+```
+
+See the [Developer Guide](docs/developer-guide.md) for more.
 
 ## Support
 
