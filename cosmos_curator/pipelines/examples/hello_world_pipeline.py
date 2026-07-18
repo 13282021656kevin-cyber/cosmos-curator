@@ -95,7 +95,7 @@ class _GPT2Stage(CuratorStage):
 
     @property
     def resources(self) -> CuratorStageResource:
-        return CuratorStageResource(cpus=1.0, gpus=0.8)
+        return CuratorStageResource(cpus=1.0, gpus=0.25)
 
     @property
     def model(self) -> ModelInterface | None:
@@ -115,9 +115,16 @@ class _GPT2Stage(CuratorStage):
 
 
 def main() -> None:
-    """Run the hello world pipeline with example prompts."""
-    # build a list of input tasks
-    tasks: list[PipelineTask] = [HelloWorldTask(prompt=x) for x in EXAMPLE_PROMPTS]
+    """Run the hello world pipeline with example prompts.
+
+    Set the NUM_TASKS env var to scale up the input load (e.g. NUM_TASKS=500).
+    Prompts are cycled from EXAMPLE_PROMPTS to reach the requested count.
+    """
+    # build a list of input tasks; NUM_TASKS scales the load for benchmarking
+    num_tasks = int(os.environ.get("NUM_TASKS", "1000"))
+    tasks: list[PipelineTask] = [
+        HelloWorldTask(prompt=EXAMPLE_PROMPTS[i % len(EXAMPLE_PROMPTS)]) for i in range(num_tasks)
+    ]
     logger.info(f"Number of input tasks: {len(tasks)}")
 
     # construct a list of pipeline stages

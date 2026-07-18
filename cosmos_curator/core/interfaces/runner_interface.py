@@ -180,3 +180,31 @@ class XennaRunner(RunnerInterface):
                 ray_shutdown_delay = 5
                 logger.info(f"Disconnecting from Ray cluster in {ray_shutdown_delay} seconds")
                 ray_cluster_utils.shutdown_cluster(flush_seconds=ray_shutdown_delay)
+
+
+def make_runner(name: str = "xenna") -> RunnerInterface:
+    """Construct a runner by name.
+
+    Args:
+        name: Runner identifier. ``"xenna"`` (default) selects the Cosmos-Xenna
+            runner; ``"ray_data"`` selects the Ray Data runner.
+
+    Returns:
+        A :class:`RunnerInterface` instance.
+
+    Raises:
+        ValueError: If ``name`` is not a known runner.
+
+    """
+    normalized = name.lower()
+    if normalized == "xenna":
+        return XennaRunner()
+    if normalized == "ray_data":
+        # Imported lazily so importing this module does not require Ray Data / pandas,
+        # and to avoid a circular import via pipeline_interface.
+        from cosmos_curator.core.interfaces.ray_data_runner import RayDataRunner  # noqa: PLC0415
+
+        return RayDataRunner()
+    valid = "'xenna', 'ray_data'"
+    err_msg = f"Unknown runner {name!r}. Valid runners: {valid}."
+    raise ValueError(err_msg)
