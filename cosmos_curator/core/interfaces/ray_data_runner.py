@@ -32,10 +32,15 @@ realises the performance thesis is a later phase (P4). Supported so far:
 * ``conda_env_name`` -> pixi ``runtime_env``; GPU stages get
   :func:`ray_data_gpu_runtime_env` (Ray per-actor CUDA masking).
 * ``process_data`` returning ``None`` drops that batch's data.
+* Per-node ``stage_setup_on_node`` runs exactly once per node via a named
+  detached coordinator actor (:class:`_NodeSetupCoordinator`).
+* ``num_workers_per_node`` -> a fixed-size ``ActorPoolStrategy`` (cluster-wide,
+  approximate -- logged explicitly, never silently capped).
+* Truly stateless stages run through a ``TaskPoolStrategy`` function path so Ray
+  Data can fuse them; stateful stages keep the actor-pool path.
 
-Deferred to later phases: per-node ``stage_setup_on_node`` coordination (runs it
-per worker with a warning), ``num_workers_per_node`` translation, and
-``TaskPoolStrategy`` fusion.
+Deferred to a later phase (P4): the field-to-column representation and
+``IOSpec``-driven projection pushdown.
 """
 
 from typing import TypeVar
@@ -43,6 +48,7 @@ from typing import TypeVar
 import pandas as pd
 import ray
 from loguru import logger
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from cosmos_curator.core.interfaces.runner_interface import RunnerInterface
 from cosmos_curator.core.interfaces.stage_interface import CuratorStage, CuratorStageSpec, PipelineTask
@@ -56,13 +62,77 @@ T = TypeVar("T", bound=PipelineTask)
 # the field-to-column representation (P4) introduces per-field columns.
 _TASK_COLUMN = "__cc_task__"
 
+# Ray namespace for the per-node setup coordinator actors, so their names do not
+# collide with any application-created named actors.
+_NODE_SETUP_NAMESPACE = "cosmos_curator.ray_data.node_setup"
+
+
+@ray.remote(num_cpus=0)
+class _NodeSetupCoordinator:
+    """Detached actor that runs a stage's per-node setup exactly once.
+
+    Ray Data has no per-node setup hook, so ``stage_setup_on_node`` (used e.g. to
+    copy model weights from shared storage to local SSD) has to be coordinated
+    ourselves. One coordinator is created per ``(node, stage)`` via a named,
+    node-pinned ``get_if_exists=True`` actor: the first worker on a node creates
+    it, every later worker looks up the same instance. Because actor method calls
+    are serialised, the first :meth:`run_once` runs the callback and flips a flag;
+    concurrent and later calls observe it as already done and return immediately.
+
+    The callback runs in this actor's process (the default environment), which is
+    appropriate for the file-copy style work ``stage_setup_on_node`` is meant for.
+    ``stage_setup_on_node`` is still expected to be idempotent.
+    """
+
+    def __init__(self) -> None:
+        """Initialise the coordinator with the setup not yet run."""
+        self._done = False
+
+    def run_once(self, stage: CuratorStage) -> None:
+        """Run ``stage.stage_setup_on_node`` if it has not run on this node yet.
+
+        Args:
+            stage: The stage whose per-node setup to run. Serialised into this
+                actor by Ray; only its ``stage_setup_on_node`` is invoked.
+
+        """
+        if self._done:
+            return
+        stage.stage_setup_on_node()
+        self._done = True
+
+
+def _run_node_setup_once(stage: CuratorStage) -> None:
+    """Ensure ``stage.stage_setup_on_node`` has run once on the caller's node.
+
+    Looks up (or creates) the :class:`_NodeSetupCoordinator` named for the current
+    node and stage, pinned to this node, and blocks until its :meth:`run_once`
+    completes. Safe to call from every worker: only the first triggers the setup.
+
+    Args:
+        stage: The stage being set up in the calling worker.
+
+    """
+    node_id = ray.get_runtime_context().get_node_id()
+    stage_name = type(stage).__name__
+    coordinator = _NodeSetupCoordinator.options(
+        name=f"cc-node-setup-{node_id}-{stage_name}",
+        namespace=_NODE_SETUP_NAMESPACE,
+        get_if_exists=True,
+        lifetime="detached",
+        # Pin the coordinator to this node so its per-node setup runs here; the
+        # detached actors are reclaimed when the runner shuts the cluster down.
+        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False),
+    ).remote()
+    ray.get(coordinator.run_once.remote(stage))
+
 
 class _CuratorStageActor:
     """Adapt a ``CuratorStage`` to a Ray Data ``map_batches`` callable class.
 
     The stage lifecycle is mapped onto the actor lifecycle:
 
-    * ``__init__``  -> ``stage_setup_on_node`` (P1: per worker, warned) + ``stage_setup``
+    * ``__init__``  -> per-node ``stage_setup_on_node`` (once/node) + ``stage_setup``
     * ``__call__``  -> unpack tasks -> ``process_data`` -> pack tasks
     * ``__del__``   -> ``destroy``
 
@@ -79,15 +149,10 @@ class _CuratorStageActor:
 
         """
         self._stage = stage
-        # P1: Ray Data has no per-node setup hook. Run the per-node setup here and
-        # warn; a detached-actor coordinator that runs it exactly once per node is
-        # a later phase (see design doc, `_NodeOnce`). `stage_setup_on_node` is
-        # expected to be idempotent, so running it per worker is safe if wasteful.
-        logger.warning(
-            f"[RayDataRunner] Running stage_setup_on_node per worker for "
-            f"{type(stage).__name__}; per-node coordination is not yet implemented."
-        )
-        self._stage.stage_setup_on_node()
+        # Ray Data has no per-node setup hook. Run `stage_setup_on_node` exactly
+        # once per node via a named, node-pinned coordinator actor, then this
+        # worker's own `stage_setup` (which may load models into this process).
+        _run_node_setup_once(self._stage)
         self._stage.stage_setup()
 
     def __call__(self, batch: pd.DataFrame) -> pd.DataFrame:
@@ -203,9 +268,12 @@ class RayDataRunner(RunnerInterface):
 
         try:
             logger.info(f"[RayDataRunner] Running pipeline with {len(input_tasks)} input tasks")
+            # Ray Data actor pools are cluster-wide, so `num_workers_per_node` is
+            # translated against the live node count (see `_compute_strategy`).
+            num_nodes = max(1, len(ray_cluster_utils.get_live_nodes(dump_info=False)))
             ds = ray.data.from_pandas(_pack_tasks(list(input_tasks)))
             for spec in stage_specs:
-                ds = _apply_stage(ds, spec)
+                ds = _apply_stage(ds, spec, num_nodes)
 
             rows = ds.take_all()
             output_tasks: list[T] = [row[_TASK_COLUMN] for row in rows]
@@ -220,12 +288,63 @@ class RayDataRunner(RunnerInterface):
                 ray_cluster_utils.shutdown_cluster(flush_seconds=ray_shutdown_delay)
 
 
-def _apply_stage(ds: "ray.data.Dataset", spec: CuratorStageSpec) -> "ray.data.Dataset":
+def _is_stateless(stage: CuratorStage) -> bool:
+    """Return whether a stage carries no per-worker state and can be fused.
+
+    A stage is treated as stateless only when it declares no GPU, has no model,
+    and overrides *none* of the lifecycle hooks (``stage_setup``,
+    ``stage_setup_on_node``, ``destroy``). Such a stage's ``process_data`` can run
+    as a plain Ray Data task (``TaskPoolStrategy``), which lets Ray Data fuse it
+    with neighbouring operators. Any override implies state that needs an actor.
+
+    Args:
+        stage: The stage to classify.
+
+    Returns:
+        ``True`` if the stage can run through the stateless task path.
+
+    """
+    cls = type(stage)
+    return (
+        stage.required_resources.gpus == 0
+        and stage.model is None
+        and cls.stage_setup is CuratorStage.stage_setup
+        and cls.stage_setup_on_node is CuratorStage.stage_setup_on_node
+        and cls.destroy is CuratorStage.destroy
+    )
+
+
+def _stateless_process(batch: pd.DataFrame, stage: CuratorStage) -> pd.DataFrame:
+    """Run a stateless stage's ``process_data`` on one batch (task path).
+
+    Mirrors :meth:`_CuratorStageActor.__call__` but without any setup/teardown,
+    so it can be used as a plain Ray Data function UDF under ``TaskPoolStrategy``.
+
+    Args:
+        batch: A single-column DataFrame of opaque task objects.
+        stage: The stateless stage to apply.
+
+    Returns:
+        A single-column DataFrame of output tasks (empty when the stage drops the
+        batch by returning ``None`` or an empty list).
+
+    """
+    tasks: list[PipelineTask] = list(batch[_TASK_COLUMN])
+    outputs = stage.process_data(tasks)
+    return _pack_tasks(outputs or [])
+
+
+def _apply_stage(ds: "ray.data.Dataset", spec: CuratorStageSpec, num_nodes: int = 1) -> "ray.data.Dataset":
     """Chain one ``CuratorStageSpec`` onto the dataset as a single ``map_batches``.
+
+    Stateful stages run as a callable-class actor pool (so ``stage_setup`` runs
+    once per worker); truly stateless stages run as a plain function under
+    ``TaskPoolStrategy`` so Ray Data can fuse them with adjacent operators.
 
     Args:
         ds: The dataset to transform.
         spec: The stage spec to apply.
+        num_nodes: Live node count, used to translate ``num_workers_per_node``.
 
     Returns:
         The transformed dataset.
@@ -233,35 +352,64 @@ def _apply_stage(ds: "ray.data.Dataset", spec: CuratorStageSpec) -> "ray.data.Da
     """
     stage = spec.stage
     resources = stage.required_resources
+    compute = _compute_strategy(spec, num_nodes)
     map_kwargs: dict[str, object] = {
-        "fn_constructor_args": (stage,),
         "batch_size": stage.stage_batch_size,
         "batch_format": "pandas",
         "num_cpus": float(resources.cpus),
         "num_gpus": float(resources.gpus),
-        "compute": _compute_strategy(spec),
+        "compute": compute,
         "runtime_env": _runtime_env_for(stage),
     }
     if resources.gpus > 0:
         # Match the existing Ray Data pipelines: let Ray's default scheduler place
         # GPU actors (avoids the SPREAD default that can strand fractional-GPU packing).
         map_kwargs["scheduling_strategy"] = "DEFAULT"
-    return ds.map_batches(_CuratorStageActor, **map_kwargs)
+
+    if isinstance(compute, ray.data.ActorPoolStrategy):
+        # Callable-class path: the actor runs the full stage lifecycle.
+        return ds.map_batches(_CuratorStageActor, fn_constructor_args=(stage,), **map_kwargs)
+    # Function path for stateless stages: no actor, fusible by Ray Data.
+    return ds.map_batches(_stateless_process, fn_args=(stage,), **map_kwargs)
 
 
-def _compute_strategy(spec: CuratorStageSpec) -> "ray.data.ActorPoolStrategy":  # noqa: ARG001
+def _compute_strategy(
+    spec: CuratorStageSpec, num_nodes: int = 1
+) -> "ray.data.ActorPoolStrategy | ray.data.TaskPoolStrategy":
     """Return the Ray Data compute strategy for a stage.
 
-    P1 always uses an autoscaling actor pool because curator stages are stateful
-    (``stage_setup`` may load models). ``num_workers_per_node`` translation (which
-    reads ``spec``) and the stateless ``TaskPoolStrategy`` fusion optimisation are
-    later phases; ``spec`` is accepted now to keep the signature stable.
+    * **Stateless** stage (see :func:`_is_stateless`) -> ``TaskPoolStrategy`` so
+      Ray Data can fuse it with neighbouring operators.
+    * **Fixed** ``num_workers_per_node`` -> a fixed-size ``ActorPoolStrategy`` of
+      ``round(num_workers_per_node * num_nodes)`` actors. Ray Data actor pools are
+      **cluster-wide**, not per-node, so this is an approximation and is logged
+      explicitly rather than silently capped.
+    * **Fixed** ``num_workers`` -> a fixed-size ``ActorPoolStrategy`` of that size.
+    * **Otherwise** -> an autoscaling ``ActorPoolStrategy(min_size=1)`` (curator
+      stages are stateful; ``stage_setup`` may load models).
 
     Args:
         spec: The stage spec.
+        num_nodes: Live node count used to translate ``num_workers_per_node``.
 
     Returns:
-        A Ray Data ``ActorPoolStrategy``.
+        A Ray Data ``TaskPoolStrategy`` or ``ActorPoolStrategy``.
 
     """
+    stage = spec.stage
+    if _is_stateless(stage):
+        return ray.data.TaskPoolStrategy()
+
+    if spec.num_workers_per_node is not None:
+        size = max(1, round(spec.num_workers_per_node * num_nodes))
+        logger.info(
+            f"[RayDataRunner] {type(stage).__name__}: num_workers_per_node="
+            f"{spec.num_workers_per_node} x {num_nodes} node(s) -> cluster-wide ActorPoolStrategy(size={size}). "
+            f"Ray Data actor pools are not per-node; this is an approximation."
+        )
+        return ray.data.ActorPoolStrategy(size=size)
+
+    if spec.num_workers is not None:
+        return ray.data.ActorPoolStrategy(size=int(spec.num_workers))
+
     return ray.data.ActorPoolStrategy(min_size=1)

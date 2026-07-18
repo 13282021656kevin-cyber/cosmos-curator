@@ -33,7 +33,10 @@ import ray
 from cosmos_curator.core.interfaces.ray_data_runner import (
     _TASK_COLUMN,
     _apply_stage,
+    _compute_strategy,
+    _is_stateless,
     _pack_tasks,
+    _run_node_setup_once,
     _runtime_env_for,
 )
 from cosmos_curator.core.interfaces.stage_interface import (
@@ -105,6 +108,17 @@ class _GpuNoEnvStage(CuratorStage):
     @property
     def resources(self) -> CuratorStageResource:
         return CuratorStageResource(cpus=1.0, gpus=0.5)
+
+
+class _StatefulStage(_UpperStage):
+    """CPU stage that overrides ``stage_setup``, so it is *not* stateless.
+
+    It must run through the actor-pool path (not the fused task path). It reuses
+    ``_UpperStage.process_data`` so its output is still assertable.
+    """
+
+    def stage_setup(self) -> None:
+        self._ready = True
 
 
 @pytest.fixture(scope="module")
@@ -227,3 +241,106 @@ def test_resource_declaration_is_forwarded() -> None:
 
     out = _run_stage_local([_Task(value="q")], _FractionalStage())
     assert out[0].value == "Q"
+
+
+# ---- P3: compute strategy & stateless classification (no Ray) ----------------
+
+
+def test_stateless_stage_is_detected() -> None:
+    """A stage with no GPU, model, or overridden lifecycle hooks is stateless."""
+    assert _is_stateless(_UpperStage()) is True
+
+
+def test_gpu_stage_is_not_stateless() -> None:
+    """A GPU stage is never stateless (must use the actor path)."""
+    assert _is_stateless(_GpuNoEnvStage()) is False
+
+
+def test_stage_overriding_setup_is_not_stateless() -> None:
+    """Overriding ``stage_setup`` implies per-worker state -> not stateless."""
+    assert _is_stateless(_StatefulStage()) is False
+
+
+def test_compute_strategy_stateless_is_task_pool() -> None:
+    """A stateless stage maps to ``TaskPoolStrategy`` so Ray Data can fuse it."""
+    strategy = _compute_strategy(CuratorStageSpec(_UpperStage()))
+    assert isinstance(strategy, ray.data.TaskPoolStrategy)
+
+
+def test_compute_strategy_workers_per_node_scales_by_node_count() -> None:
+    """``num_workers_per_node`` becomes a fixed cluster-wide actor pool size."""
+    spec = CuratorStageSpec(_StatefulStage(), num_workers_per_node=2)
+    strategy = _compute_strategy(spec, num_nodes=3)
+    assert isinstance(strategy, ray.data.ActorPoolStrategy)
+    # size=6 is encoded as min_size == max_size == 6.
+    assert strategy.min_size == 6
+    assert strategy.max_size == 6
+
+
+def test_compute_strategy_fixed_num_workers() -> None:
+    """``num_workers`` becomes a fixed-size actor pool of that size."""
+    spec = CuratorStageSpec(_StatefulStage(), num_workers=4)
+    strategy = _compute_strategy(spec)
+    assert isinstance(strategy, ray.data.ActorPoolStrategy)
+    assert strategy.min_size == 4
+    assert strategy.max_size == 4
+
+
+def test_compute_strategy_defaults_to_autoscaling_actor_pool() -> None:
+    """A stateful stage with no worker hints autoscales from a single actor."""
+    strategy = _compute_strategy(CuratorStageSpec(_StatefulStage()))
+    assert isinstance(strategy, ray.data.ActorPoolStrategy)
+    assert strategy.min_size == 1
+    assert strategy.max_size > 1  # unbounded (inf) upper bound
+
+
+# ---- P3: actor path & per-node setup coordination (local Ray) ----------------
+
+
+@pytest.mark.usefixtures("_ray_local")
+def test_stateful_stage_runs_through_actor_path() -> None:
+    """A stateful stage still produces correct output via the actor-pool path."""
+    out = _run_stage_local([_Task(value="hi")], _StatefulStage())
+    assert out[0].value == "HI"
+
+
+@ray.remote
+class _CallCounter:
+    """A tiny Ray actor counting how many times ``inc`` was called."""
+
+    def __init__(self) -> None:
+        self._n = 0
+
+    def inc(self) -> None:
+        self._n += 1
+
+    def get(self) -> int:
+        return self._n
+
+
+class _NodeSetupCountingStage(CuratorStage):
+    """Stage whose ``stage_setup_on_node`` bumps a shared counter actor."""
+
+    def __init__(self, counter: object) -> None:
+        self._counter = counter
+
+    def stage_setup_on_node(self) -> None:
+        ray.get(self._counter.inc.remote())
+
+    def process_data(self, tasks: list[_Task]) -> list[_Task] | None:  # type: ignore[override]
+        return tasks
+
+
+@pytest.mark.usefixtures("_ray_local")
+def test_node_setup_runs_once_across_repeated_calls() -> None:
+    """``_run_node_setup_once`` runs the per-node setup exactly once per node."""
+    counter = _CallCounter.remote()
+    stage = _NodeSetupCountingStage(counter)
+
+    _run_node_setup_once(stage)
+    _run_node_setup_once(stage)
+    _run_node_setup_once(stage)
+
+    # All three calls target the same (single) node, so setup runs exactly once.
+    assert ray.get(counter.get.remote()) == 1
+
