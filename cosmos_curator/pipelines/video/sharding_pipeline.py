@@ -26,6 +26,7 @@ import collections
 import pathlib
 import time
 from collections.abc import Generator, Iterable
+from typing import Any
 
 from loguru import logger
 
@@ -34,6 +35,8 @@ from cosmos_curator.core.interfaces.stage_interface import CuratorStage, Curator
 from cosmos_curator.core.utils.config import args_utils
 from cosmos_curator.core.utils.dataset import dimensions, webdataset_utils
 from cosmos_curator.core.utils.misc import grouping
+from cosmos_curator.core.utils.resume.ledger_sink import LedgerConfig
+from cosmos_curator.core.utils.resume.run_ledger import RunLedger, code_version, derive_run_id
 from cosmos_curator.core.utils.storage.storage_client import StoragePrefix
 from cosmos_curator.core.utils.storage.storage_utils import (
     create_path,
@@ -207,6 +210,25 @@ def shard(args: argparse.Namespace) -> None:
         _shard(settings, profiling_ns)
 
 
+def _shard_run_id_params(settings: ShardPipelineSettings) -> dict[str, Any]:
+    """Return the output-affecting shard settings used to derive a stable resume ``run_id``.
+
+    Excludes runtime/observability flags (verbose, profiling, resume) so the ``run_id`` matches
+    between an original run and its resume, but changes if the shard *layout* would change.
+    """
+    return {
+        "input_clip_path": settings.input_clip_path,
+        "annotation_version": settings.annotation_version,
+        "captioning_algorithm": settings.captioning_algorithm,
+        "target_tar_size_mb": settings.target_tar_size_mb,
+        "max_tars_per_part": settings.max_tars_per_part,
+        "min_clips_per_tar": settings.min_clips_per_tar,
+        "drop_small_shards": settings.drop_small_shards,
+        "semantic_dedup_epsilon": settings.semantic_dedup_epsilon,
+        "input_semantic_dedup_path": settings.input_semantic_dedup_path,
+    }
+
+
 def _shard(settings: ShardPipelineSettings, profiling_args_ns: argparse.Namespace) -> None:
     """Run the shard pipeline.
 
@@ -225,6 +247,26 @@ def _shard(settings: ShardPipelineSettings, profiling_args_ns: argparse.Namespac
     verify_path(settings.output_dataset_path, level=1)
     create_path(settings.output_dataset_path)
 
+    # Opt-in resumable run ledger. Sharding is fan-in (a shard packs many clips, and part_num is
+    # not stable across runs), so resume is per-clip: skip clips already recorded as sharded and
+    # append the rest as new parts. run_id is derived from the output-affecting shard params so it
+    # is stable across the original run and its resume. See docs/curator/design/resumable-run-ledger.md.
+    resume = settings.common.resume
+    run_id = derive_run_id(
+        stages=["shard"],
+        params=_shard_run_id_params(settings),
+        code_version=code_version(),
+        input_digest="",
+    )
+    completed_clip_ids: set[str] | None = None
+    if resume:
+        completed_clip_ids = RunLedger.open(
+            output_dataset_path,
+            run_id,
+            profile_name=settings.common.output_s3_profile_name,
+        ).completed_task_ids()
+        logger.info(f"Shard resume {run_id}: {len(completed_clip_ids)} clip(s) already sharded")
+
     # get input samples
     samples = extract_shard_tasks(
         settings.input_clip_path,
@@ -233,6 +275,8 @@ def _shard(settings: ShardPipelineSettings, profiling_args_ns: argparse.Namespac
         settings.common.output_s3_profile_name,
         settings.annotation_version,
         verbose=settings.common.verbose,
+        resume=resume,
+        completed_clip_ids=completed_clip_ids,
     )
     logger.info(f"Found {len(samples)} samples under input path {settings.input_clip_path}.")
 
@@ -282,10 +326,22 @@ def _shard(settings: ShardPipelineSettings, profiling_args_ns: argparse.Namespac
         ),
     ]
 
+    # Record clip completion under <output>/_ledger/<run_id> when resuming, so a later resume can
+    # skip the clips this run shards. Off by default (no ledger, empty-output guard enforced).
+    ledger_config = (
+        LedgerConfig(
+            output_path=output_dataset_path,
+            run_id=run_id,
+            profile_name=settings.common.output_s3_profile_name,
+        )
+        if resume
+        else None
+    )
     output_packets: list[ShardPipeTask] = run_pipeline(
         tasks,
         stages,
         args=profiling_args_ns,
+        ledger_config=ledger_config,
     )
     sync_common_from_namespace(settings, profiling_args_ns)
     if settings.common.perf_profile:

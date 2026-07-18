@@ -44,6 +44,7 @@ from cosmos_curator.core.interfaces.stage_interface import (
     PipelineTask,
 )
 from cosmos_curator.core.utils.data.bytes_transport import bytes_to_numpy
+from cosmos_curator.core.utils.resume.ledger_sink import LedgerConfig
 from cosmos_curator.pipelines.video.super_resolution.super_resolution_builders import (
     SuperResolutionConfig,
     build_super_resolution_stages,
@@ -171,6 +172,12 @@ def _parse_args() -> argparse.Namespace:
     sr.add_argument("--sr-out-fps", type=float, default=None, help="Output FPS (None = preserve source).")
     sr.add_argument("--sr-tmp-dir", type=str, default=None, help="Temp directory for window segment files.")
     sr.add_argument("--verbose", action="store_true", default=False, help="Enable verbose logging.")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="Skip videos already upscaled in a previous run (run-ledger cold resume).",
+    )
 
     return parser.parse_args()
 
@@ -210,7 +217,13 @@ def main() -> None:
         _VideoWriteStage(args.output_dir),
     ]
 
-    run_pipeline(tasks, stages)
+    # Opt-in resumable run ledger: with --resume, record each upscaled video's completion under
+    # <output-dir>/_ledger and skip videos already done on a re-run. Safe here because each task
+    # is one whole video (SplitPipeTask.resume_key = uuid5(session_id), no clip chunking) and the
+    # terminal _VideoWriteStage writes a deterministic {stem}_sr.mp4.
+    ledger_config = LedgerConfig(output_path=args.output_dir, run_id="") if args.resume else None
+
+    run_pipeline(tasks, stages, ledger_config=ledger_config, resume=args.resume)
     logger.info("Super-resolution pipeline completed")
 
 

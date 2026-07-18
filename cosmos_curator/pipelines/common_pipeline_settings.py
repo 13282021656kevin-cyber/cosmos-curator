@@ -207,6 +207,7 @@ def add_settings_cli_arguments[T: attrs.AttrsInstance](
 
 
 _EXECUTION_MODES = frozenset(("AUTO", "BATCH", "STREAMING"))
+_RUNNERS = frozenset(("xenna", "ray_data"))
 
 # Dest names registered by :func:`add_profiling_args` only (subset of this class).
 PROFILING_CLI_FIELDS: frozenset[str] = frozenset(
@@ -249,9 +250,34 @@ class CommonPipelineSettings:
             choices=_EXECUTION_MODES,
         ),
     )
+    runner: str = attrs.field(
+        validator=validators.in_(_RUNNERS),
+        metadata=cli(
+            help=(
+                "Pipeline execution backend. 'xenna' (default) uses the Cosmos-Xenna "
+                "streaming/batch engine; 'ray_data' runs the same stages on Ray Data via "
+                "RayDataRunner. Existing pipelines are unaffected by the default."
+            ),
+            default="xenna",
+            choices=_RUNNERS,
+        ),
+    )
     limit: int = attrs.field(
         validator=validators.ge(0),
         metadata=cli(help="Limit number of input videos to process.", default=0),
+    )
+    resume: bool = attrs.field(
+        validator=validators.instance_of(bool),
+        metadata=cli(
+            help=(
+                "Resume a previous run: skip tasks already recorded as completed in the run "
+                "ledger under the output path, continuing where a killed run left off. Requires "
+                "the pipeline to enable the ledger. See docs/curator/design/resumable-run-ledger.md."
+            ),
+            default=False,
+            arg_type=None,
+            action="store_true",
+        ),
     )
     verbose: bool = attrs.field(
         validator=validators.instance_of(bool),

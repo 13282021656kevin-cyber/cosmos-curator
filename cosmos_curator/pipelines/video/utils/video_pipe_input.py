@@ -441,6 +441,28 @@ def _worker_read_clip_metadata(
         return None
 
 
+def filter_unsharded_clips(clip_samples: list[ClipSample], completed_clip_ids: set[str] | None) -> list[ClipSample]:
+    """Drop clip samples whose ``uuid`` is already recorded as sharded (cold-resume filter).
+
+    Args:
+        clip_samples: All discovered clip samples.
+        completed_clip_ids: Clip ``uuid``s already packed into a written shard (from the run
+            ledger), or ``None`` when not resuming.
+
+    Returns:
+        The clip samples still needing to be sharded (unchanged when ``completed_clip_ids`` is
+        ``None`` or empty).
+
+    """
+    if not completed_clip_ids:
+        return clip_samples
+    remaining = [sample for sample in clip_samples if sample.uuid not in completed_clip_ids]
+    logger.info(
+        f"Shard resume: skipping {len(clip_samples) - len(remaining)} already-sharded clip(s), {len(remaining)} remain",
+    )
+    return remaining
+
+
 def extract_shard_tasks(  # noqa: PLR0913
     input_path: str,
     output_path: str,
@@ -449,17 +471,26 @@ def extract_shard_tasks(  # noqa: PLR0913
     version: str,
     *,
     verbose: bool = False,
+    resume: bool = False,
+    completed_clip_ids: set[str] | None = None,
 ) -> list[ClipSample]:
-    """Extract list of clip paths from the input S3 or local path."""
+    """Extract list of clip paths from the input S3 or local path.
+
+    When ``resume`` is ``False`` (default) the output path must be empty. When ``resume`` is
+    ``True`` the emptiness guard is skipped (a resume run appends new shard parts via the
+    existing ``starting_part_num`` logic) and clips already recorded in the run ledger
+    (``completed_clip_ids``) are filtered out. See docs/curator/design/resumable-run-ledger.md.
+    """
     clip_samples = []
     client_input = get_storage_client(input_path, profile_name=input_s3_profile_name)
     client_output = get_storage_client(output_path, profile_name=output_s3_profile_name)
-    # TODO: support fail-restart
-    # verify output path is empty
-    objects_in_output = get_files_relative(output_path, client_output)
-    if len(objects_in_output) > 0:
-        error_msg = f"Expect output path {output_path} to be empty"
-        raise ValueError(error_msg)
+    # Verify the output path is empty unless resuming; a resume run appends new parts and skips
+    # clips already sharded (recorded in the run ledger).
+    if not resume:
+        objects_in_output = get_files_relative(output_path, client_output)
+        if len(objects_in_output) > 0:
+            error_msg = f"Expect output path {output_path} to be empty (pass --resume to append to an existing run)"
+            raise ValueError(error_msg)
     # extract clip metadata paths
     logger.info(f"Extracting clip metadata from {input_path} ...")
     clip_metadata_paths = _get_clip_metadata_paths_from_summary(input_path, client_input, version)
@@ -480,7 +511,7 @@ def extract_shard_tasks(  # noqa: PLR0913
             if clip_sample is not None:
                 clip_samples.append(clip_sample)
 
-    return clip_samples
+    return filter_unsharded_clips(clip_samples, completed_clip_ids)
 
 
 def _load_parquet_ids(

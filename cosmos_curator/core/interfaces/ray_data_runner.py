@@ -19,12 +19,14 @@ payloads as :class:`~cosmos_curator.core.interfaces.runner_interface.XennaRunner
 but on top of Ray Data instead of Cosmos-Xenna. The operator and interface layers
 are unchanged; all engine-specific translation lives here.
 
-This covers phases **P1 (skeleton)** and **P2 (GPU & environments)** of the runner
-described in ``docs/curator/design/ray-data-runner.md``. It uses the simplest possible bridge:
-each ``PipelineTask`` is carried as an opaque, picklable object in a single Ray
-Data column (:data:`_TASK_COLUMN`). This is correct but forfeits columnar
-transport and projection pushdown; the field-to-column representation that
-realises the performance thesis is a later phase (P4). Supported so far:
+This covers phases **P1-P4** of the runner described in
+``docs/curator/design/ray-data-runner.md``. As of **P4** the default bridge is the
+*field-to-column* representation in
+:mod:`cosmos_curator.core.utils.ray_data_adapter`: each top-level ``attrs`` field of a
+task becomes its own Ray Data column (plus a hidden type column), and a stage's declared
+``IOSpec.reads`` / ``writes`` drive **projection pushdown** on 1:1 stages. The opaque
+single-column form (:data:`_TASK_COLUMN`) survives only as a fallback for non-``attrs`` or
+heterogeneous payloads. Supported:
 
 * CPU **and GPU** stateful stages (``stage_setup`` / ``process_data`` / ``destroy``).
 * ``stage_batch_size`` -> ``map_batches(batch_size=...)``.
@@ -38,12 +40,14 @@ realises the performance thesis is a later phase (P4). Supported so far:
   approximate -- logged explicitly, never silently capped).
 * Truly stateless stages run through a ``TaskPoolStrategy`` function path so Ray
   Data can fuse them; stateful stages keep the actor-pool path.
-
-Deferred to a later phase (P4): the field-to-column representation and
-``IOSpec``-driven projection pushdown.
+* **P4:** field-to-column packing; ``IOSpec``-driven top-level projection pushdown with an
+  identity-gated pass-through carry on clean 1:1 stages; a record-only ``IOSpec`` honesty
+  guard (``CC_RAYDATA_VALIDATE_IOSPEC``). Pushdown pays off for *flat* tasks; nested-path
+  pushdown (e.g. ``videos[].clips[]...``) is normalized to the top-level field and left as
+  future work (see the design doc's residual limits).
 """
 
-from typing import TypeVar
+from typing import Any, TypeVar, cast
 
 import pandas as pd
 import ray
@@ -52,15 +56,17 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from cosmos_curator.core.interfaces.runner_interface import RunnerInterface
 from cosmos_curator.core.interfaces.stage_interface import CuratorStage, CuratorStageSpec, PipelineTask
+from cosmos_curator.core.utils import ray_data_adapter as adapter
 from cosmos_curator.core.utils.infra import ray_cluster_utils
 from cosmos_curator.core.utils.pixi_runtime_envs import PixiRuntimeEnv, ray_data_gpu_runtime_env
 
 T = TypeVar("T", bound=PipelineTask)
 
-# Name of the opaque object column carrying whole ``PipelineTask`` objects in P1.
-# The double-underscore prefix keeps it from colliding with real task fields once
-# the field-to-column representation (P4) introduces per-field columns.
-_TASK_COLUMN = "__cc_task__"
+# Opaque object column carrying whole ``PipelineTask`` objects (P1 fallback). Kept as an
+# alias to the adapter constant so the fallback path and its tests remain stable.
+_TASK_COLUMN = adapter.TASK_COLUMN
+# Back-compat alias: the opaque packer used by the fallback path and its tests.
+_pack_tasks = adapter.pack_opaque
 
 # Ray namespace for the per-node setup coordinator actors, so their names do not
 # collide with any application-created named actors.
@@ -115,7 +121,7 @@ def _run_node_setup_once(stage: CuratorStage) -> None:
     """
     node_id = ray.get_runtime_context().get_node_id()
     stage_name = type(stage).__name__
-    coordinator = _NodeSetupCoordinator.options(
+    coordinator = _NodeSetupCoordinator.options(  # type: ignore[attr-defined]  # ray adds .options at decoration
         name=f"cc-node-setup-{node_id}-{stage_name}",
         namespace=_NODE_SETUP_NAMESPACE,
         get_if_exists=True,
@@ -136,8 +142,10 @@ class _CuratorStageActor:
     * ``__call__``  -> unpack tasks -> ``process_data`` -> pack tasks
     * ``__del__``   -> ``destroy``
 
-    In P1 the batch is a single-column :class:`pandas.DataFrame` whose
-    :data:`_TASK_COLUMN` holds the opaque task objects.
+    The batch is a :class:`pandas.DataFrame`. On the P4 columnar path it has one column
+    per top-level task field plus the hidden type column; on the fallback path it is the
+    single opaque :data:`_TASK_COLUMN`. All packing/unpacking is delegated to
+    :mod:`cosmos_curator.core.utils.ray_data_adapter` via :func:`_run_stage`.
     """
 
     def __init__(self, stage: CuratorStage) -> None:
@@ -156,23 +164,8 @@ class _CuratorStageActor:
         self._stage.stage_setup()
 
     def __call__(self, batch: pd.DataFrame) -> pd.DataFrame:
-        """Process one batch of tasks through the stage.
-
-        Args:
-            batch: A single-column DataFrame of opaque task objects.
-
-        Returns:
-            A single-column DataFrame of the stage's output tasks. An empty
-            DataFrame is returned when the stage yields no output (``None`` or an
-            empty list), which drops the batch's data from the dataset.
-
-        """
-        tasks: list[PipelineTask] = list(batch[_TASK_COLUMN])
-        outputs = self._stage.process_data(tasks)
-        # `None` means "discard this batch's data" (not "terminate the stream").
-        if not outputs:
-            return _pack_tasks([])
-        return _pack_tasks(outputs)
+        """Process one batch of tasks through the stage (see :func:`_run_stage`)."""
+        return _run_stage(self._stage, batch)
 
     def __del__(self) -> None:
         """Tear down the stage when the actor is destroyed."""
@@ -182,18 +175,124 @@ class _CuratorStageActor:
             logger.warning(f"[RayDataRunner] stage.destroy() raised during teardown: {exc}")
 
 
-def _pack_tasks(tasks: list[PipelineTask]) -> pd.DataFrame:
-    """Pack a list of tasks into the P1 single opaque-object column.
+def _stage_reads_writes(stage: CuratorStage) -> tuple[set[str], set[str]]:
+    """Return a stage's declared top-level ``(reads, writes)`` columns from its ``IOSpec``.
+
+    A stage that declares no ``IOSpec`` (or one with empty ``reads``) yields an empty
+    ``reads`` set, which the caller treats as "materialize all fields, no pushdown". The
+    contract lookup is best-effort: any failure (e.g. a wrapper without ``describe``)
+    degrades to the safe no-pushdown path.
+    """
+    try:
+        io = stage.describe().io
+    except Exception:  # noqa: BLE001 - contract is optional; degrade to no pushdown
+        return set(), set()
+    return adapter.top_level_fields(io.reads), adapter.top_level_fields(io.writes)
+
+
+def _run_stage(stage: CuratorStage, batch: pd.DataFrame) -> pd.DataFrame:
+    """Run one batch through a stage, bridging the columnar (or opaque) representation.
+
+    Flow: unpack the batch into task objects (materializing only the declared ``reads``
+    columns when the stage opts into pushdown), run ``process_data``, then re-pack. A
+    ``None``/empty result drops the batch while keeping the block schema-compatible.
 
     Args:
-        tasks: The tasks to carry.
+        stage: The stage to apply.
+        batch: The input batch (columnar with the hidden type column, or opaque).
 
     Returns:
-        A DataFrame with exactly the :data:`_TASK_COLUMN` column. ``object`` dtype
-        is forced so an empty frame still round-trips as the same schema.
+        The output batch, schema-compatible with the stage's other output blocks.
 
     """
-    return pd.DataFrame({_TASK_COLUMN: pd.Series(tasks, dtype=object)})
+    opaque = adapter.TYPE_COLUMN not in batch.columns
+    reads_cols, writes_cols = _stage_reads_writes(stage)
+    # Pushdown only applies on the columnar path with a declared, non-empty `reads`.
+    pushdown = bool(reads_cols) and not opaque
+    validate = pushdown and adapter.validate_reads_enabled()
+
+    # In validation mode we materialize everything (so the stage runs correctly) and wrap
+    # the undeclared fields to record accesses; otherwise pushdown materializes only reads.
+    materialize = reads_cols if (pushdown and not validate) else None
+    tasks = adapter.unpack_frame(batch, materialize=materialize)
+
+    sink: set[str] = set()
+    unread: set[str] = set()
+    if validate:
+        present = {c for c in batch.columns if c not in (adapter.TASK_COLUMN, adapter.TYPE_COLUMN)}
+        unread = present - reads_cols
+        for task in tasks:
+            adapter.wrap_unread_fields(task, unread, sink)
+
+    outputs = stage.process_data(tasks)
+
+    if validate:
+        if sink:
+            logger.warning(
+                f"[RayDataRunner] {type(stage).__name__}.process_data touched undeclared field(s) "
+                f"{sorted(sink)} not in IOSpec.reads={sorted(reads_cols)} (top-level granularity)."
+            )
+        # Restore real values on any input-derived objects before packing.
+        for task in tasks:
+            adapter.unwrap_tracked(task, unread)
+
+    # `None`/empty means "discard this batch's data" (not "terminate the stream").
+    if not outputs:
+        return adapter.empty_like(batch)
+
+    outputs = list(outputs)
+    if opaque:
+        # Fallback path in, fallback path out: keep the whole opaque block form.
+        return adapter.pack_opaque(outputs)
+    if not pushdown:
+        return adapter.pack_tasks(outputs)
+    return _repack_pushdown(batch, tasks, outputs, reads_cols, writes_cols)
+
+
+def _repack_pushdown(
+    batch: pd.DataFrame,
+    tasks: list[PipelineTask],
+    outputs: list[PipelineTask],
+    reads_cols: set[str],
+    writes_cols: set[str],
+) -> pd.DataFrame:
+    """Re-pack a pushdown stage's output, carrying unread columns through the block.
+
+    * **Clean 1:1** (same length and positional identity, ``out[i] is tasks[i]``): reuse
+      the input block and overwrite only the ``writes`` columns from the output objects.
+      Unread columns ride through untouched and were never materialized into Python.
+    * **Otherwise** (fan-out / filter / reorder / mixed): restore the unread fields onto
+      any input-derived output objects (they held placeholders under pushdown), then do a
+      full field-to-column pack. Fresh objects already carry all their fields.
+
+    Args:
+        batch: The input block.
+        tasks: The unpacked input tasks (identity anchors for the carry).
+        outputs: The stage's returned tasks.
+        reads_cols: Declared top-level read columns.
+        writes_cols: Declared top-level write columns.
+
+    Returns:
+        The output block.
+
+    """
+    if len(outputs) == len(tasks) and all(o is t for o, t in zip(outputs, tasks, strict=True)):
+        result = batch.copy()
+        for col in writes_cols:
+            if col in result.columns:
+                result[col] = pd.Series([getattr(o, col) for o in outputs], dtype=object, index=result.index)
+        return result
+
+    if tasks:
+        unread = [name for name in adapter.field_names(type(tasks[0])) if name not in reads_cols]
+        records = batch.to_dict("records")
+        id_to_idx = {id(t): i for i, t in enumerate(tasks)}
+        for out in outputs:
+            idx = id_to_idx.get(id(out))
+            if idx is not None:
+                for name in unread:
+                    object.__setattr__(out, name, records[idx][name])
+    return adapter.pack_tasks(outputs)
 
 
 def _runtime_env_for(stage: CuratorStage) -> "ray.runtime_env.RuntimeEnv | None":
@@ -271,12 +370,14 @@ class RayDataRunner(RunnerInterface):
             # Ray Data actor pools are cluster-wide, so `num_workers_per_node` is
             # translated against the live node count (see `_compute_strategy`).
             num_nodes = max(1, len(ray_cluster_utils.get_live_nodes(dump_info=False)))
-            ds = ray.data.from_pandas(_pack_tasks(list(input_tasks)))
+            # from_pandas returns a MaterializedDataset; _apply_stage returns a lazy Dataset.
+            ds: ray.data.Dataset = ray.data.from_pandas(adapter.pack_tasks(list(input_tasks)))
             for spec in stage_specs:
                 ds = _apply_stage(ds, spec, num_nodes)
 
             rows = ds.take_all()
-            output_tasks: list[T] = [row[_TASK_COLUMN] for row in rows]
+            # Full reconstruction (materialize every field) into the user's task objects.
+            output_tasks: list[T] = adapter.unpack_rows(rows)  # type: ignore[assignment]
             if not output_tasks:
                 logger.warning("[RayDataRunner] Pipeline execution produced no output")
                 return None
@@ -321,17 +422,15 @@ def _stateless_process(batch: pd.DataFrame, stage: CuratorStage) -> pd.DataFrame
     so it can be used as a plain Ray Data function UDF under ``TaskPoolStrategy``.
 
     Args:
-        batch: A single-column DataFrame of opaque task objects.
+        batch: The input batch (columnar with the hidden type column, or opaque).
         stage: The stateless stage to apply.
 
     Returns:
-        A single-column DataFrame of output tasks (empty when the stage drops the
-        batch by returning ``None`` or an empty list).
+        The output batch (schema-compatible; empty when the stage drops the batch by
+        returning ``None`` or an empty list).
 
     """
-    tasks: list[PipelineTask] = list(batch[_TASK_COLUMN])
-    outputs = stage.process_data(tasks)
-    return _pack_tasks(outputs or [])
+    return _run_stage(stage, batch)
 
 
 def _apply_stage(ds: "ray.data.Dataset", spec: CuratorStageSpec, num_nodes: int = 1) -> "ray.data.Dataset":
@@ -350,10 +449,10 @@ def _apply_stage(ds: "ray.data.Dataset", spec: CuratorStageSpec, num_nodes: int 
         The transformed dataset.
 
     """
-    stage = spec.stage
+    stage = cast("CuratorStage", spec.stage)
     resources = stage.required_resources
     compute = _compute_strategy(spec, num_nodes)
-    map_kwargs: dict[str, object] = {
+    map_kwargs: dict[str, Any] = {
         "batch_size": stage.stage_batch_size,
         "batch_format": "pandas",
         "num_cpus": float(resources.cpus),
@@ -369,8 +468,9 @@ def _apply_stage(ds: "ray.data.Dataset", spec: CuratorStageSpec, num_nodes: int 
     if isinstance(compute, ray.data.ActorPoolStrategy):
         # Callable-class path: the actor runs the full stage lifecycle.
         return ds.map_batches(_CuratorStageActor, fn_constructor_args=(stage,), **map_kwargs)
-    # Function path for stateless stages: no actor, fusible by Ray Data.
-    return ds.map_batches(_stateless_process, fn_args=(stage,), **map_kwargs)
+    # Function path for stateless stages: no actor, fusible by Ray Data. The extra `stage`
+    # arg is bound via fn_args, which Ray Data's UDF type hint does not model.
+    return ds.map_batches(_stateless_process, fn_args=(stage,), **map_kwargs)  # type: ignore[arg-type]
 
 
 def _compute_strategy(
@@ -396,7 +496,7 @@ def _compute_strategy(
         A Ray Data ``TaskPoolStrategy`` or ``ActorPoolStrategy``.
 
     """
-    stage = spec.stage
+    stage = cast("CuratorStage", spec.stage)
     if _is_stateless(stage):
         return ray.data.TaskPoolStrategy()
 

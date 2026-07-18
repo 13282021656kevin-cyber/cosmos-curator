@@ -65,10 +65,22 @@ class ParamSpec:
 class IOSpec:
     """What task type flows through the stage and which fields it touches.
 
-    ``reads`` / ``writes`` are task-field names. A planner can validate that a
-    stage's ``reads`` are covered by the ``writes`` of upstream stages, which is
-    otherwise impossible because ``process_data`` erases the concrete task type
-    down to ``PipelineTask``.
+    ``reads`` / ``writes`` are task-field names (dotted / indexed paths such as
+    ``videos[].clips[].encoded_data`` are allowed and describe nested access). A planner
+    can validate that a stage's ``reads`` are covered by the ``writes`` of upstream
+    stages, which is otherwise impossible because ``process_data`` erases the concrete
+    task type down to ``PipelineTask``.
+
+    **Authoritative for the Ray Data runner (P4).** The Ray Data runner treats ``reads``
+    as an authoritative declaration for *top-level* projection pushdown: it materializes
+    only the top-level fields named in ``reads`` into the task objects handed to
+    ``process_data`` and carries the rest through the Arrow block untouched (nested paths
+    normalize to their top-level field). A stage declaring **no** ``IOSpec`` — or one with
+    empty ``reads`` — conservatively gets **all** fields materialized (correct, just no
+    pushdown), so existing stages keep working unchanged. Because pushdown relies on this,
+    a stage that reads a field it did not declare would observe a placeholder; the runner
+    ships a record-only honesty guard (``CC_RAYDATA_VALIDATE_IOSPEC``) that logs such
+    top-level violations. Declare ``reads`` truthfully and completely to opt into pushdown.
     """
 
     task_type: str

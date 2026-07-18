@@ -34,6 +34,7 @@ This directory collects documentation for the curator pipeline layer. It is orga
 - [Multi-Camera Design](design/multicam.md) - multi-camera data model and implementation plan.
 - [Pixi Environment Refactor Design](design/pixi-environments.md) - developer and runtime environment boundaries.
 - [Release Versioning Design](design/release-versioning.md) - tag-derived release and package versioning.
+- [Resumable Run Ledger Design](design/resumable-run-ledger.md) - task-level durable ledger for cross-restart cold resume.
 - [Ray Data Design](design/ray-data.md) - Ray Data direction and implementation notes.
 - [Ray Data Runner Design](design/ray-data-runner.md) - proposal to run one operator layer on Xenna and Ray Data via a runner adapter.
 - [Ray Data Captioning Design](design/ray-data-captioning.md) - Qwen captioning through Ray Data LLM.

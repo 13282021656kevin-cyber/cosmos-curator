@@ -36,7 +36,7 @@ def add_profiling_args(parser: argparse.ArgumentParser) -> None:
 def add_common_args(parser: argparse.ArgumentParser) -> None:
     """Add common command line arguments to the parser.
 
-    Includes S3, execution-mode, limit, verbose, model-weights, and
+    Includes S3, execution-mode, runner, limit, verbose, model-weights, and
     profiling flags (same fields as :class:`~cosmos_curator.pipelines.common_pipeline_settings.CommonPipelineSettings`).
 
     Args:
