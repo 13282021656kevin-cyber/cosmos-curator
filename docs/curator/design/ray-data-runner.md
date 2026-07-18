@@ -4,14 +4,13 @@
 > **Author:** _to be filled by MR author_
 > **Date:** 2026-07
 >
-> **⚠️ Decision required — promote `IOSpec` to an authoritative contract.** The performance
-> thesis of this design (projection pushdown, [Performance model](#performance-model--residual-limits))
-> rests on treating a stage's declared `IOSpec.reads` / `writes` as *authoritative* rather than
-> merely descriptive. This is a cross-cutting commitment (stages must declare `reads` honestly
-> to opt into pushdown; a validation mechanism keeps them honest). It does **not** block P1–P3,
-> which use the opaque-column fallback and need no `IOSpec`, but it **gates P4**. Reviewers
-> should accept or reject this promotion before P4 begins. See
-> [Risk 5](#risks--open-questions).
+> **✅ Decision resolved — `IOSpec` promoted to an authoritative contract (P4 implemented).**
+> The performance thesis of this design (projection pushdown, [Performance model](#performance-model--residual-limits))
+> treats a stage's declared `IOSpec.reads` / `writes` as *authoritative* rather than merely
+> descriptive. Stages opt into pushdown by declaring `reads` honestly; a record-only
+> validation mechanism (`CC_RAYDATA_VALIDATE_IOSPEC`) keeps them honest. Stages declaring no
+> `IOSpec` get all columns (safe, no pushdown), so P1–P3 stages are unaffected. See
+> [Risk 5](#risks--open-questions) and the [P4 entry](#phased-implementation).
 > **Relationship to [`ray-data.md`](ray-data.md):** This document proposes a *different*
 > direction. `ray-data.md` argues for **separate implementations** (Xenna pipelines and Ray
 > Data pipelines written independently, no bridge code). This document proposes the opposite:
@@ -340,12 +339,28 @@ is inherently streaming and lazy — so v1 only logs it and does not branch on i
   model. Run `_GPT2Stage` under an `env`-marked GPU test.
 - **P3 — Lifecycle & scaling.** `_NodeOnce`, `destroy`, `num_workers_per_node` translation,
   `TaskPoolStrategy` fusion optimization, fan-out validation.
-- **P4 — Field-to-column representation.** Replace the opaque codec with `attrs.fields` →
-  Arrow columns in `ray_data_adapter.py`; wire `IOSpec.reads`/`writes` for projection pushdown
-  on 1:1 stages. This is where the performance thesis is realized and measured (large-payload
-  transport, pushdown skip). Requires promoting `IOSpec` to authoritative (see Risks).
-- **P5 — Wiring.** `make_runner` factory + CLI `runner` field + update
-  [`pipeline-design.md`](../guides/pipeline-design.md).
+- **P4 — Field-to-column representation. ✅ Implemented.** The opaque codec is replaced by
+  the field-to-column codec in
+  [`ray_data_adapter.py`](../../../cosmos_curator/core/utils/ray_data_adapter.py): each
+  top-level `attrs` field becomes its own column (native for scalars, `object`-dtype for
+  containers / nested / `LazyData`), a hidden `__cc_type__` column carries the class for
+  reconstruction (via `cls.__new__` + `object.__setattr__`, bypassing validators), and it
+  is the runner's **default** representation (opaque form is the fallback for non-`attrs` /
+  heterogeneous blocks). `IOSpec.reads`/`writes` drive **top-level** projection pushdown on
+  1:1 stages, with an **identity-gated** pass-through carry (`out[i] is tasks[i]`) that
+  falls back to a per-object restore for reorder/fan-out/filter so pass-through columns are
+  never mis-attached. Cross-block schema is kept stable (dropped batches emit the input
+  schema). `IOSpec` is promoted to authoritative (Risk 5). **Honest scope:** the pushdown
+  win lands on *flat* tasks; for video tasks the heavy payload is nested under a single
+  `videos` field, so top-level columnarization approximates the opaque form and nested-path
+  pushdown (`videos[].clips[]...`) is deferred.
+- **P5 — Wiring. ✅ Implemented.** `make_runner("xenna"|"ray_data")` factory in
+  [`runner_interface.py`](../../../cosmos_curator/core/interfaces/runner_interface.py);
+  `run_pipeline` selects the runner from `args.runner` (falling back to a directly-passed
+  `runner=` instance); a `runner` CLI field (default `"xenna"`) on
+  [`CommonPipelineSettings`](../../../cosmos_curator/pipelines/common_pipeline_settings.py)
+  exposes `--runner {xenna,ray_data}`; the
+  [`pipeline-design.md`](../guides/pipeline-design.md) guide documents runner selection.
 
 ---
 
@@ -361,15 +376,15 @@ is inherently streaming and lazy — so v1 only logs it and does not branch on i
    with a warning.
 4. **`num_run_attempts_python` retries.** Xenna's Python-level per-stage retry has no 1:1 Ray
    Data equivalent (Ray Data offers task-level `max_retries`). Recorded as a known gap.
-5. **`IOSpec` correctness becomes load-bearing. — ⚠️ DECISION REQUIRED (gates P4).**
+5. **`IOSpec` correctness becomes load-bearing. — ✅ ACCEPTED & IMPLEMENTED (P4).**
    Projection pushdown is only safe if a stage's declared `reads`/`writes` are truthful and
-   complete. A stage that reads an undeclared field would see a missing value once pushdown is
-   enabled (P4). Mitigations: default to materializing **all** columns when no `IOSpec` is
-   declared (safe, no pushdown), and add a debug/validation mode that materializes everything
-   and asserts a stage touched only its declared fields. This promotes `stage_contract.py`'s
-   `IOSpec` from documentation to a verified contract — consistent with the repo's existing
-   self-describing-stage direction. **Reviewers must accept or reject this promotion before P4;
-   P1–P3 are unaffected.**
+   complete. As shipped in P4: a stage declaring **no** `IOSpec` (or empty `reads`)
+   conservatively gets **all** columns materialized (safe, no pushdown), so existing stages
+   are unaffected. Declaring `reads` opts a stage into pushdown and promotes `IOSpec` from
+   documentation to an authoritative contract (`stage_contract.py`). A **record-only**
+   validation mode (`CC_RAYDATA_VALIDATE_IOSPEC`) materializes everything and logs a warning
+   naming any **top-level** field a stage touched but did not declare (it never raises, and —
+   given nested paths normalize to their top-level field — validates top-level honesty only).
 6. **Relationship to `pipelines/ray_data/`.** Whether the existing hand-written Ray Data
    pipelines eventually migrate onto `RayDataRunner` is deferred; this proposal only adds the
    unified path.

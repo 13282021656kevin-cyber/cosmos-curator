@@ -75,6 +75,7 @@ def test_common_parser_scalar_action_type_matches_field_annotation() -> None:
         ("input_s3_profile_name", str),
         ("output_s3_profile_name", str),
         ("execution_mode", str),
+        ("runner", str),
         ("limit", int),
         ("model_weights_path", str),
         ("profile_cpu_exclude", str),
@@ -144,3 +145,28 @@ def test_execution_mode_default_is_auto() -> None:
     parser = _common_parser()
     args = parser.parse_args([])
     assert args.execution_mode == "AUTO"
+
+
+def test_runner_has_argparse_choices() -> None:
+    """Runner exposes xenna and ray_data as argparse choices."""
+    parser = _common_parser()
+    action = _action_for_dest(parser, "runner")
+    assert action is not None
+    assert action.choices is not None
+    assert set(action.choices) == {"xenna", "ray_data"}
+
+
+def test_runner_default_is_xenna() -> None:
+    """With no flag, the default runner stays Xenna so existing pipelines are unaffected."""
+    parser = _common_parser()
+    args = parser.parse_args([])
+    assert args.runner == "xenna"
+
+
+def test_runner_parse_and_from_namespace_roundtrip() -> None:
+    """Parsing --runner and building settings preserves the selected backend."""
+    parser = _common_parser()
+    args = parser.parse_args(["--runner", "ray_data"])
+    assert args.runner == "ray_data"
+    settings = CommonPipelineSettings.from_namespace(args)
+    assert settings.runner == "ray_data"

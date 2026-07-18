@@ -26,6 +26,8 @@ run of ``_GPT2Stage`` is an ``env``-marked test under
 ``tests/cosmos_curator/pipelines/examples`` so the ``gputest`` task collects it.
 """
 
+from typing import ClassVar
+
 import attrs
 import pytest
 import ray
@@ -37,14 +39,17 @@ from cosmos_curator.core.interfaces.ray_data_runner import (
     _is_stateless,
     _pack_tasks,
     _run_node_setup_once,
+    _run_stage,
     _runtime_env_for,
 )
+from cosmos_curator.core.interfaces.stage_contract import IOSpec
 from cosmos_curator.core.interfaces.stage_interface import (
     CuratorStage,
     CuratorStageResource,
     CuratorStageSpec,
     PipelineTask,
 )
+from cosmos_curator.core.utils import ray_data_adapter as adapter
 
 
 @attrs.define
@@ -344,3 +349,111 @@ def test_node_setup_runs_once_across_repeated_calls() -> None:
     # All three calls target the same (single) node, so setup runs exactly once.
     assert ray.get(counter.get.remote()) == 1
 
+
+# ---- P4: field-to-column bridge (local Ray) ----------------------------------
+
+
+def _run_columnar(tasks: list[_Task], stage: CuratorStage) -> list[_Task]:
+    """Apply a stage through the P4 field-column bridge and reassemble."""
+    ds = ray.data.from_pandas(adapter.pack_tasks(list(tasks)))
+    ds = _apply_stage(ds, CuratorStageSpec(stage))
+    return adapter.unpack_rows(ds.take_all())
+
+
+@pytest.mark.usefixtures("_ray_local")
+def test_columnar_one_to_one_equivalence() -> None:
+    """The field-column bridge preserves 1:1 operator semantics."""
+    out = _run_columnar([_Task(value="hello"), _Task(value="world")], _UpperStage())
+    assert sorted(t.value for t in out) == ["HELLO", "WORLD"]
+
+
+@pytest.mark.usefixtures("_ray_local")
+def test_columnar_untouched_field_survives() -> None:
+    """A field the stage does not touch round-trips unchanged as its own column."""
+    tasks = [_Task(value="a", payload=b"\x00\x01"), _Task(value="b", payload=b"\x02")]
+    out = _run_columnar(tasks, _UpperStage())
+    assert {t.value: t.payload for t in out} == {"A": b"\x00\x01", "B": b"\x02"}
+
+
+@pytest.mark.usefixtures("_ray_local")
+def test_columnar_fan_out_and_drop_share_schema() -> None:
+    """Fan-out and drop blocks stay schema-compatible when unioned by ``take_all``."""
+    fan = _run_columnar([_Task(value="v1"), _Task(value="v2")], _FanOutStage())
+    assert sorted(t.value for t in fan) == ["v1-a", "v1-b", "v2-a", "v2-b"]
+    assert _run_columnar([_Task(value="x")], _DropStage()) == []
+
+
+# ---- P4: projection pushdown (direct, no Ray) --------------------------------
+
+
+class _PushdownUpper(CuratorStage):
+    """1:1 stage declaring only ``value``; asserts ``payload`` is NOT materialized."""
+
+    _contract_io: ClassVar[IOSpec] = IOSpec(task_type="_Task", reads=["value"], writes=["value"])
+
+    def process_data(self, tasks: list[_Task]) -> list[_Task] | None:  # type: ignore[override]
+        for task in tasks:
+            # Under pushdown, the undeclared heavy field is a placeholder default.
+            assert task.payload == b""
+            task.value = task.value.upper()
+        return tasks
+
+
+class _ReorderUpper(_PushdownUpper):
+    """Same declaration, but returns a same-length REORDERED list (breaks positional carry)."""
+
+    def process_data(self, tasks: list[_Task]) -> list[_Task] | None:  # type: ignore[override]
+        super().process_data(tasks)
+        return list(reversed(tasks))
+
+
+def _run_stage_direct(tasks: list[_Task], stage: CuratorStage) -> list[_Task]:
+    """Drive ``_run_stage`` in-process on a columnar batch (no Ray actors)."""
+    result = _run_stage(stage, adapter.pack_tasks(list(tasks)))
+    return adapter.unpack_frame(result)
+
+
+def test_pushdown_skips_unread_field_but_carries_it() -> None:
+    """A declared 1:1 stage never materializes the unread field, yet it survives output."""
+    tasks = [_Task(value="a", payload=b"\x01"), _Task(value="b", payload=b"\x02")]
+    out = _run_stage_direct(tasks, _PushdownUpper())  # in-stage assert proves non-materialization
+    assert {t.value: t.payload for t in out} == {"A": b"\x01", "B": b"\x02"}
+
+
+def test_pushdown_reorder_does_not_misattach_passthrough() -> None:
+    """A same-length reordered result keeps each row paired with its own unread column."""
+    tasks = [_Task(value="a", payload=b"\x01"), _Task(value="b", payload=b"\x02")]
+    out = _run_stage_direct(tasks, _ReorderUpper())
+    # Identity-gated carry falls back to per-object restore: pairing is preserved.
+    assert {t.value: t.payload for t in out} == {"A": b"\x01", "B": b"\x02"}
+
+
+# ---- P4: IOSpec honesty guard (direct, no Ray) -------------------------------
+
+
+class _LeakyStage(CuratorStage):
+    """Declares it reads only ``value`` but actually touches ``payload`` (undeclared)."""
+
+    _contract_io: ClassVar[IOSpec] = IOSpec(task_type="_Task", reads=["value"], writes=["value"])
+
+    def process_data(self, tasks: list[_Task]) -> list[_Task] | None:  # type: ignore[override]
+        for task in tasks:
+            _ = len(task.payload)  # undeclared read
+            task.value = task.value.upper()
+        return tasks
+
+
+def test_honesty_guard_flags_undeclared_read(monkeypatch) -> None:  # noqa: ANN001
+    """Validation mode logs a warning when a stage touches an undeclared field."""
+    monkeypatch.setenv(adapter._VALIDATE_ENV, "1")
+    from loguru import logger  # noqa: PLC0415
+
+    warnings: list[str] = []
+    sink_id = logger.add(lambda m: warnings.append(str(m)), level="WARNING")
+    try:
+        out = _run_stage_direct([_Task(value="a", payload=b"\x01\x02")], _LeakyStage())
+    finally:
+        logger.remove(sink_id)
+    # Correctness holds in validation mode (all fields materialized), and the leak is logged.
+    assert out[0].value == "A"
+    assert any("undeclared" in w and "payload" in w for w in warnings)

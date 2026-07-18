@@ -67,6 +67,38 @@ class PipelineTask:
         """
         return 0
 
+    def resume_key(self) -> str | None:
+        """Return a stable, content-addressed id for cold-resume dedup, or ``None`` to opt out.
+
+        The resumable run ledger (see ``docs/curator/design/resumable-run-ledger.md``) uses this
+        as the single join key between the driver's input filter and the completion sink. It must
+        be:
+
+        * **stable** across process/cluster restarts and serialization, and
+        * **identical** for the input task and every task derived from it (so a completion record
+          written for a derived task matches the original input on resume).
+
+        The default returns ``None``, which means the task never participates in skip-on-resume --
+        it always re-runs. This is the safe default: a subclass opts in only when it can provide a
+        deterministic id (e.g. a ``uuid5`` of the source URI).
+        """
+        return None
+
+    def ledger_completion_keys(self) -> list[str]:
+        """Return the completion keys this task represents when it reaches the ledger sink.
+
+        This exists for **fan-in / convergence** tasks: a task that aggregates many independent
+        inputs (e.g. a shard grouping N clips) is not itself a resumable unit, but each underlying
+        input is. Such a task overrides this to return one key per underlying persisted unit, so
+        the sink records completion for *every* input the task consumed -- enabling input-level
+        resume for pipelines whose resumable granularity differs from the task granularity.
+
+        The default derives from :meth:`resume_key`: ``[resume_key()]`` when it is set, else ``[]``.
+        So 1:1 tasks need only override ``resume_key``; fan-in tasks override this method.
+        """
+        key = self.resume_key()
+        return [key] if key is not None else []
+
 
 @attrs.define
 class CuratorStageResource:

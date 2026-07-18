@@ -222,6 +222,30 @@ In hello-world pipeline,
     run_pipeline(tasks, stages)
 ```
 
+#### Selecting the Runner
+
+The same stages can execute on either engine through a `RunnerInterface`. The default is
+the Cosmos-Xenna streaming/batch engine; `ray_data` runs the identical stages on Ray Data
+via `RayDataRunner` (see the [Ray Data Runner design](../design/ray-data-runner.md)).
+
+Select the runner in one of two ways:
+
+- **CLI**: pipelines that use the common args expose `--runner {xenna,ray_data}` (default
+  `xenna`). When you pass the parsed `args` to `run_pipeline(..., args=args)`, the runner is
+  built from `args.runner`.
+- **Programmatically**: pass a runner instance directly, which takes precedence over `args`:
+
+  ```python
+  from cosmos_curator.core.interfaces.ray_data_runner import RayDataRunner
+
+  run_pipeline(tasks, stages, runner=RayDataRunner())
+  ```
+
+Stage code is unchanged either way. A stage that declares
+[`IOSpec.reads`/`writes`](../../../cosmos_curator/core/interfaces/stage_contract.py) opts into
+Ray Data projection pushdown; stages that declare nothing still run correctly (all fields
+materialized). The default stays Xenna, so existing pipelines are unaffected.
+
 #### StageSpec Customization
 
 When building the pipeline, each `CuratorStage` class is wrapped by a `CuratorStageSpec` class with a list of properties.

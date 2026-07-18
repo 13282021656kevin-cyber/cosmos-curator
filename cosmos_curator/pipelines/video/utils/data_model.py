@@ -22,7 +22,7 @@ import sys
 from collections import deque
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import attrs
 import numpy as np
@@ -965,6 +965,17 @@ class SplitPipeTask(PipelineTask):
         """
         return self.videos[0]
 
+    def resume_key(self) -> str | None:
+        """Return a stable cold-resume id derived from ``session_id`` (source video / session).
+
+        ``session_id`` is the source video path (single camera) or the multi-cam session id --
+        the stable identity of this task's input, preserved end to end as the task fans out into
+        clips. Hashing it with ``uuid5`` yields the same id on every run and for every derived
+        task, so the completion sink and the resume filter agree. See
+        :meth:`~cosmos_curator.core.interfaces.stage_interface.PipelineTask.resume_key`.
+        """
+        return str(uuid5(NAMESPACE_URL, self.session_id))
+
     @property
     def fraction(self) -> float:
         """Calculate fraction of processed video in the task.
@@ -1080,6 +1091,16 @@ class ShardPipeTask(PipelineTask):
         for sample in self.samples:
             total_size += sample.get_major_size()
         return total_size
+
+    def ledger_completion_keys(self) -> list[str]:
+        """Return one ledger completion key per clip sample (fan-in: a shard packs many clips).
+
+        A shard's ``part_num`` is not stable across runs, so the shard itself is not a resumable
+        unit; each ``ClipSample.uuid`` is. Recording a ``done`` per sample lets a resumable shard
+        run skip clips already packed into a written shard. See
+        :meth:`~cosmos_curator.core.interfaces.stage_interface.PipelineTask.ledger_completion_keys`.
+        """
+        return [sample.uuid for sample in self.samples]
 
 
 def assert_time_alignment(tasks: list[SplitPipeTask]) -> None:

@@ -17,8 +17,9 @@
 import argparse
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
-from typing import TypeVar
+from typing import TypeVar, cast
 
+import attrs
 import ray
 from loguru import logger
 
@@ -30,6 +31,8 @@ from cosmos_curator.core.utils.infra import hardware_info, ray_cluster_utils
 from cosmos_curator.core.utils.infra.profiling import _apply_profiling_config, profiling_wrapper
 from cosmos_curator.core.utils.misc.stage_replay import StageSaveConfig, should_save_stage, stage_save_wrapper
 from cosmos_curator.core.utils.model.model_utils import download_model_weights_on_all_nodes
+from cosmos_curator.core.utils.resume.ledger_sink import LedgerConfig, ledger_sink_wrapper
+from cosmos_curator.core.utils.resume.run_ledger import RunLedger, code_version, derive_run_id, digest_input_keys
 from cosmos_xenna.pipelines.private.specs import (
     ExecutionMode,
 )
@@ -285,6 +288,7 @@ def _build_pipeline_stage_specs(
     stages: Sequence[CuratorStage | CuratorStageSpec],
     stage_save_config: StageSaveConfig | None,
     args: argparse.Namespace | None = None,
+    ledger_config: LedgerConfig | None = None,
 ) -> list[CuratorStageSpec]:
     """Build a list of pipeline stage specs from the given stages.
 
@@ -306,6 +310,8 @@ def _build_pipeline_stage_specs(
             wrapped with the requested instrumentation backends via
             ``profiling_wrapper()``.  Profiling artifacts are
             written to ``<output-path>/profile``.
+        ledger_config: When provided, the terminal stage is wrapped to
+            append run-ledger completion records (opt-in; ``None`` = off).
 
     Returns:
         A list of ``CuratorStageSpec`` ready for execution.
@@ -333,11 +339,100 @@ def _build_pipeline_stage_specs(
         for spec in stage_specs:
             spec.stage = profiling_wrapper(spec.stage, profiling_config)  # type: ignore[arg-type]
 
+    # Record task completion in the run ledger by wrapping the terminal stage (opt-in; no-op when
+    # ledger_config is None). See docs/curator/design/resumable-run-ledger.md.
+    if ledger_config is not None and stage_specs:
+        terminal_spec = cast("CuratorStageSpec", ledger_sink_wrapper(stage_specs[-1], ledger_config))
+        stage_specs[-1] = terminal_spec
+
     _fill_stage_spec_defaults(stage_specs)
     return stage_specs
 
 
 T = TypeVar("T", bound=PipelineTask)
+
+# CLI/args keys that do NOT affect task outputs, so they must be excluded from the run_id --
+# otherwise a resumed run (which flips `resume`, may change `runner`, verbosity, profiling, etc.)
+# would derive a different run_id and fail to match the original run's ledger.
+_RUN_ID_EXCLUDED_ARGS = frozenset(
+    {
+        "resume",
+        "runner",
+        "execution_mode",
+        "verbose",
+        "limit",
+        "perf_profile",
+        "profile_tracing",
+        "profile_tracing_sampling",
+        "profile_tracing_otlp_endpoint",
+        "profile_cpu",
+        "profile_memory",
+        "profile_gpu",
+        "profile_cpu_exclude",
+        "profile_memory_exclude",
+        "profile_gpu_exclude",
+        "stage_replay",
+        "stage_compare",
+    },
+)
+
+
+def _raw_stage_names(stages: Sequence[CuratorStage | CuratorStageSpec]) -> list[str]:
+    """Return ordered stage class names from a mixed stage/spec sequence (pipeline shape)."""
+    names: list[str] = []
+    for stage in stages:
+        inner = stage.stage if isinstance(stage, CuratorStageSpec) else stage
+        names.append(type(inner).__name__)
+    return names
+
+
+def _params_for_run_id(args: argparse.Namespace | None) -> dict[str, object]:
+    """Return the output-affecting CLI params (excludes :data:`_RUN_ID_EXCLUDED_ARGS`)."""
+    if args is None:
+        return {}
+    return {k: v for k, v in vars(args).items() if k not in _RUN_ID_EXCLUDED_ARGS}
+
+
+def _input_resume_digest(input_tasks: Sequence[PipelineTask]) -> str:
+    """Return a digest of the input set's resume keys (opted-in tasks only)."""
+    keys = [key for task in input_tasks if (key := task.resume_key()) is not None]
+    return digest_input_keys(keys)
+
+
+def _finalize_ledger_config(
+    ledger_config: LedgerConfig,
+    stages: Sequence[CuratorStage | CuratorStageSpec],
+    input_tasks: Sequence[PipelineTask],
+    args: argparse.Namespace | None,
+) -> LedgerConfig:
+    """Fill in a derived ``run_id`` when the caller left it blank; otherwise return as-is."""
+    if ledger_config.run_id:
+        return ledger_config
+    run_id = derive_run_id(
+        stages=_raw_stage_names(stages),
+        params=_params_for_run_id(args),
+        code_version=code_version(),
+        input_digest=_input_resume_digest(input_tasks),
+    )
+    return attrs.evolve(ledger_config, run_id=run_id)
+
+
+def _filter_completed_tasks[T: PipelineTask](input_tasks: list[T], ledger_config: LedgerConfig) -> list[T]:
+    """Drop already-completed tasks (by ``resume_key``) using the run's ledger.
+
+    Tasks whose ``resume_key`` is ``None`` (opted out) are always kept -- they re-run.
+    """
+    ledger = RunLedger.open(ledger_config.output_path, ledger_config.run_id, profile_name=ledger_config.profile_name)
+    done = ledger.completed_task_ids()
+    if not done:
+        logger.info(f"Resume run {ledger_config.run_id}: ledger has no completed tasks; running full input set")
+        return input_tasks
+    kept = [task for task in input_tasks if (key := task.resume_key()) is None or key not in done]
+    logger.info(
+        f"Resume run {ledger_config.run_id}: skipping {len(input_tasks) - len(kept)} completed task(s), "
+        f"{len(kept)} remain",
+    )
+    return kept
 
 
 def run_pipeline[T: PipelineTask](  # noqa: PLR0913
@@ -347,6 +442,9 @@ def run_pipeline[T: PipelineTask](  # noqa: PLR0913
     runner: RunnerInterface | None = None,
     stage_save_config: StageSaveConfig | None = None,
     args: argparse.Namespace | None = None,
+    ledger_config: LedgerConfig | None = None,
+    *,
+    resume: bool = False,
 ) -> list[T]:
     """Run the pipeline with the given pipeline spec.
 
@@ -362,6 +460,15 @@ def run_pipeline[T: PipelineTask](  # noqa: PLR0913
             enabled backends (e.g. pyinstrument, memray,
             torch.profiler).  Profiling artifacts are written to
             ``<output-path>/profile``.
+        ledger_config: When provided, the pipeline's terminal stage is
+            transparently wrapped to append task-completion records to a
+            run ledger (see ``docs/curator/design/resumable-run-ledger.md``).
+            ``None`` (default) leaves behavior unchanged. The ``run_id`` is
+            derived automatically when left blank.
+        resume: When ``True`` (or ``args.resume`` is set) and a
+            ``ledger_config`` is provided, already-completed tasks (by
+            ``resume_key``) are filtered out of ``input_tasks`` before the
+            run, so the pipeline continues where a killed run left off.
 
     Returns:
         A list of pipeline payloads.
@@ -374,8 +481,24 @@ def run_pipeline[T: PipelineTask](  # noqa: PLR0913
         runner_name = getattr(args, "runner", "xenna") if args is not None else "xenna"
         runner = make_runner(runner_name)
 
+    # Resolve the run ledger: derive a run_id if the caller left it blank, and (when resuming)
+    # filter already-completed tasks out of the input before handing them to the runner. Resume
+    # requires a ledger to consult; without one we log and run the full set.
+    should_resume = resume or bool(getattr(args, "resume", False))
+    if ledger_config is not None:
+        ledger_config = _finalize_ledger_config(ledger_config, stages, input_tasks, args)
+        if should_resume:
+            input_tasks = _filter_completed_tasks(input_tasks, ledger_config)
+            if not input_tasks:
+                # Everything was already completed on a prior run. Short-circuit rather than hand an
+                # empty input set to the engine (a streaming runner may block on empty input).
+                logger.info(f"Resume run {ledger_config.run_id}: all input tasks already completed; nothing to run.")
+                return []
+    elif should_resume:
+        logger.warning("Resume requested but no ledger_config was provided; running the full input set.")
+
     # Build a list of StageSpecs and fill in default config values.
-    stage_specs = _build_pipeline_stage_specs(stages, stage_save_config, args)
+    stage_specs = _build_pipeline_stage_specs(stages, stage_save_config, args, ledger_config)
     execution_mode = getattr(args, "execution_mode", "AUTO") if args is not None else "AUTO"
 
     # Run the pipeline!
