@@ -35,6 +35,7 @@ This directory collects documentation for the curator pipeline layer. It is orga
 - [Pixi Environment Refactor Design](design/pixi-environments.md) - developer and runtime environment boundaries.
 - [Release Versioning Design](design/release-versioning.md) - tag-derived release and package versioning.
 - [Ray Data Design](design/ray-data.md) - Ray Data direction and implementation notes.
+- [Ray Data Runner Design](design/ray-data-runner.md) - proposal to run one operator layer on Xenna and Ray Data via a runner adapter.
 - [Ray Data Captioning Design](design/ray-data-captioning.md) - Qwen captioning through Ray Data LLM.
 - [Split Output Comparison Design](design/split-output-comparison.md) - feature-comparator design for split output reports.
 - [Sensor Library Design](design/sensor-library.md) - sensor data model and API direction.

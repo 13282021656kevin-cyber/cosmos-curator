@@ -22,7 +22,7 @@ from typing import TypeVar
 import ray
 from loguru import logger
 
-from cosmos_curator.core.interfaces.runner_interface import RunnerInterface, XennaRunner
+from cosmos_curator.core.interfaces.runner_interface import RunnerInterface, make_runner
 from cosmos_curator.core.interfaces.stage_interface import CuratorStage, CuratorStageSpec, PipelineTask
 from cosmos_curator.core.utils.config.operation_context import get_tmp_dir
 from cosmos_curator.core.utils.environment import MODEL_WEIGHTS_PREFIX
@@ -117,6 +117,91 @@ def download_models(model_names: list[str], model_weights_prefix: str = MODEL_WE
         return future.result()
 
 
+def _collect_model_names_and_gpus(stages: list[CuratorStageSpec]) -> tuple[set[str], float]:
+    """Collect the union of model IDs and the total GPUs requested across stages.
+
+    Runner-agnostic: used by both the Xenna and Ray Data runners.
+
+    Args:
+        stages: List of pipeline stage specs.
+
+    Returns:
+        A ``(model_names, num_gpus_requested)`` tuple.
+
+    """
+    model_names: set[str] = set()
+    num_gpus_requested: float = 0
+    logger.debug(f"Number of pipeline stages: {len(stages)}")
+    for stage in stages:
+        # mypy type-narrowing
+        if stage.stage.model is not None:  # type: ignore[attr-defined]
+            model_names.update(stage.stage.model.model_id_names)  # type: ignore[attr-defined]
+        num_gpus_requested += stage.stage.required_resources.gpus
+        logger.debug(stage.display_str())
+    return model_names, num_gpus_requested
+
+
+def _download_required_models(
+    stages: list[CuratorStageSpec],
+    model_weights_prefix: str = MODEL_WEIGHTS_PREFIX,
+) -> int:
+    """Download the model weights required by ``stages`` on all nodes.
+
+    Runner-agnostic step shared by every runner: it inspects the stages for the
+    models they use, downloads those weights across the cluster, and reports the
+    number of GPUs available. It performs no Xenna-specific execution-mode
+    resolution (see :func:`_resolve_execution_mode`).
+
+    Args:
+        stages: List of pipeline stage specs.
+        model_weights_prefix: Prefix for model weights in local or cloud storage.
+
+    Returns:
+        int: Number of GPUs available in the Ray cluster.
+
+    """
+    model_names, _ = _collect_model_names_and_gpus(stages)
+    return download_models(list(model_names), model_weights_prefix)
+
+
+def _resolve_execution_mode(
+    stages: list[CuratorStageSpec],
+    num_gpus_available: int,
+    execution_mode: str = "AUTO",
+) -> ExecutionMode:
+    """Resolve the Xenna ``ExecutionMode`` from requested vs. available GPUs.
+
+    Xenna-specific: STREAMING requires enough GPUs to co-schedule every GPU
+    stage at once, otherwise BATCH runs stages sequentially. Ray Data does not
+    use this (it is inherently streaming and lazy).
+
+    Args:
+        stages: List of pipeline stage specs.
+        num_gpus_available: Number of GPUs available in the Ray cluster.
+        execution_mode: ``"AUTO"`` selects STREAMING when enough GPUs are available, otherwise
+            BATCH. ``"STREAMING"`` or ``"BATCH"`` forces the respective mode.
+
+    Returns:
+        ExecutionMode: The execution mode for the pipeline.
+
+    """
+    _, num_gpus_requested = _collect_model_names_and_gpus(stages)
+    logger.info(
+        f"Required GPUs to run STREAMING mode vs. available GPUs: {num_gpus_requested} vs. {num_gpus_available}"
+    )
+
+    if execution_mode == "AUTO":
+        return ExecutionMode["STREAMING"] if num_gpus_requested <= num_gpus_available else ExecutionMode["BATCH"]
+
+    mode = ExecutionMode[execution_mode]
+    if mode is ExecutionMode.STREAMING and num_gpus_requested > num_gpus_available:
+        logger.warning(
+            f"STREAMING mode requested but stages want {num_gpus_requested} GPUs and only "
+            f"{num_gpus_available} are available; pipeline may fail to schedule."
+        )
+    return mode
+
+
 def _prepare_to_run_pipeline(
     stages: list[CuratorStageSpec],
     model_weights_prefix: str = MODEL_WEIGHTS_PREFIX,
@@ -137,31 +222,8 @@ def _prepare_to_run_pipeline(
         ExecutionMode: The execution mode for the pipeline.
 
     """
-    model_names: set[str] = set()
-    num_gpus_requested: float = 0
-    logger.debug(f"Number of pipeline stages: {len(stages)}")
-    for stage in stages:
-        # mypy type-narrowing
-        if stage.stage.model is not None:  # type: ignore[attr-defined]
-            model_names.update(stage.stage.model.model_id_names)  # type: ignore[attr-defined]
-        num_gpus_requested += stage.stage.required_resources.gpus
-        logger.debug(stage.display_str())
-
-    num_gpus_available = download_models(list(model_names), model_weights_prefix)
-    logger.info(
-        f"Required GPUs to run STREAMING mode vs. available GPUs: {num_gpus_requested} vs. {num_gpus_available}"
-    )
-
-    if execution_mode == "AUTO":
-        return ExecutionMode["STREAMING"] if num_gpus_requested <= num_gpus_available else ExecutionMode["BATCH"]
-
-    mode = ExecutionMode[execution_mode]
-    if mode is ExecutionMode.STREAMING and num_gpus_requested > num_gpus_available:
-        logger.warning(
-            f"STREAMING mode requested but stages want {num_gpus_requested} GPUs and only "
-            f"{num_gpus_available} are available; pipeline may fail to schedule."
-        )
-    return mode
+    num_gpus_available = _download_required_models(stages, model_weights_prefix)
+    return _resolve_execution_mode(stages, num_gpus_available, execution_mode)
 
 
 def _conditionally_wrap_stage(
@@ -309,7 +371,8 @@ def run_pipeline[T: PipelineTask](  # noqa: PLR0913
 
     """
     if runner is None:
-        runner = XennaRunner()
+        runner_name = getattr(args, "runner", "xenna") if args is not None else "xenna"
+        runner = make_runner(runner_name)
 
     # Build a list of StageSpecs and fill in default config values.
     stage_specs = _build_pipeline_stage_specs(stages, stage_save_config, args)
